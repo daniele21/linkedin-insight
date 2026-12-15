@@ -1,0 +1,161 @@
+"""One-request feasibility diagnostic; not a production collector.
+
+The operator obtains a token through the official developer portal. No raw
+response, access token, post URN, or member record is printed or stored.
+"""
+from __future__ import annotations
+
+import argparse
+from getpass import getpass
+import json
+import re
+import sys
+from typing import Literal
+from urllib.parse import quote
+
+import httpx
+
+API_ORIGIN = "https://api.linkedin.com"
+DMA_SCOPES = frozenset({"r_dma_portability_self_serve", "r_dma_portability_member"})
+CREATOR_SCOPE = "r_member_postAnalytics"
+POST_URN = re.compile(r"urn:li:(share|ugcPost):[0-9]+")
+VERSION = re.compile(r"20[0-9]{2}(0[1-9]|1[0-2])")
+MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+def probe(
+    *,
+    kind: Literal["dma", "creator"],
+    token: str,
+    scope: str,
+    marketing_version: str | None = None,
+    post_urn: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, object]:
+    """Single documented GET. Scope is operator-attested, not introspected."""
+    if not token or any(c.isspace() for c in token):
+        raise ValueError("Invalid access token format")
+    if kind == "dma":
+        if scope not in DMA_SCOPES:
+            raise ValueError("A granted personal portability scope is required")
+        endpoint = "/rest/memberSnapshotData"
+        query = "q=criteria&domain=MEMBER_SHARE_INFO"
+        version = "202312"
+    elif kind == "creator":
+        if scope != CREATOR_SCOPE:
+            raise ValueError("Approved creator analytics scope is required")
+        if not marketing_version or not VERSION.fullmatch(marketing_version):
+            raise ValueError("Provide a currently supported marketing version")
+        if not post_urn or not POST_URN.fullmatch(post_urn):
+            raise ValueError("Provide a verified own post URN")
+        version = marketing_version
+        union = "ugc" if post_urn.startswith("urn:li:ugcPost:") else "share"
+        endpoint = "/rest/memberCreatorPostAnalytics"
+        query = f"q=entity&entity=({union}:{quote(post_urn, safe='')})&queryType=IMPRESSION&aggregation=TOTAL"
+    else:
+        raise ValueError("Unsupported probe")
+
+    report: dict[str, object] = {
+        "probe": kind, "version": version, "scope_attested": scope,
+        "demographics": "NOT_DOCUMENTED", "stored": False,
+    }
+    # Fixed origin/path, no user-controlled URL and no redirects. Environment
+    # proxies disabled so auth is not inadvertently sent to another service.
+    try:
+        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False,
+                          transport=transport) as client:
+            with client.stream("GET", f"{API_ORIGIN}{endpoint}?{query}",
+                               headers={"Authorization": f"Bearer {token}",
+                                        "LinkedIn-Version": version,
+                                        "X-Restli-Protocol-Version": "2.0.0",
+                                        "Accept": "application/json"}) as response:
+                status = response.status_code
+                report["http_status"] = status
+                if status in {401, 403}:
+                    return {**report, "status": "NOT_GRANTED"}
+                if status == 429:
+                    return {**report, "status": "RATE_LIMITED"}
+                if status >= 500:
+                    return {**report, "status": "TEMP_UNAVAILABLE"}
+                if status != 200:
+                    return {**report, "status": "REQUEST_REJECTED"}
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(body) + len(chunk) > MAX_BODY_BYTES:
+                        return {**report, "status": "RESPONSE_TOO_LARGE"}
+                    body.extend(chunk)
+                try:
+                    data = json.loads(body)
+                except (ValueError, UnicodeError):
+                    return {**report, "status": "INVALID_RESPONSE"}
+    except httpx.HTTPError:
+        # Never log HTTP exceptions, request URLs, headers or response bodies.
+        return {**report, "status": "TRANSPORT_ERROR"}
+
+    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
+        return {**report, "status": "INVALID_RESPONSE"}
+    elements = data["elements"]
+    if kind == "dma":
+        if not elements:
+            return {**report, "status": "EMPTY_OR_NOT_READY"}
+        if len(elements) != 1 or not isinstance(elements[0], dict):
+            return {**report, "status": "INVALID_RESPONSE"}
+        entry = elements[0]
+        if entry.get("snapshotDomain") != "MEMBER_SHARE_INFO":
+            return {**report, "status": "UNEXPECTED_DOMAIN"}
+        records = entry.get("snapshotData")
+        if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+            return {**report, "status": "INVALID_RESPONSE"}
+        # Only report shape and count; no record values or arbitrary keys.
+        if not records:
+            return {**report, "status": "EMPTY_OR_NOT_READY"}
+        return {**report, "status": "SNAPSHOT_RESPONSE_VERIFIED",
+                "records_on_page": len(records), "pagination_tested": False,
+                "post_identity_tested": False}
+
+    if not elements:
+        return {**report, "status": "EMPTY_OR_NOT_READY"}
+    if len(elements) != 1 or not isinstance(elements[0], dict):
+        return {**report, "status": "INVALID_RESPONSE"}
+    item = elements[0]
+    target = item.get("targetEntity")
+    target_ok = target == post_urn or (isinstance(target, dict) and target == {union: post_urn})
+    if (not target_ok or item.get("metricType") != "IMPRESSION"
+            or type(item.get("count")) is not int or item["count"] < 0
+            or item.get("dateRange") is not None):
+        return {**report, "status": "INVALID_RESPONSE"}
+    return {**report, "status": "IMPRESSION_RESPONSE_VERIFIED",
+            "metric": "IMPRESSION", "native_ui_comparison_tested": False}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Explicit, redacted official LinkedIn API probe")
+    parser.add_argument("kind", choices=["dma", "creator"])
+    parser.add_argument("--scope", required=True, choices=sorted(DMA_SCOPES | {CREATOR_SCOPE}))
+    parser.add_argument("--marketing-version")
+    parser.add_argument("--confirm-authorized", action="store_true",
+                        help="Confirm actual product grant, member consent and terms review")
+    args = parser.parse_args(argv)
+    if not args.confirm_authorized or not sys.stdin.isatty():
+        print("Probe requires explicit authorization confirmation and an interactive terminal.")
+        return 2
+    if args.kind == "creator" and args.scope != CREATOR_SCOPE:
+        print("Creator access requires its approved scope.")
+        return 2
+    if args.kind == "dma" and args.scope not in DMA_SCOPES:
+        print("DMA access requires a granted personal portability scope.")
+        return 2
+    try:
+        urn = getpass("Verified own post URN (not logged): ") if args.kind == "creator" else None
+        token = getpass("Official portal access token (not logged): ")
+        report = probe(kind=args.kind, token=token, scope=args.scope,
+                       marketing_version=args.marketing_version, post_urn=urn)
+    except (ValueError, EOFError, KeyboardInterrupt):
+        print("Probe cancelled or invalid configuration.")
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return 0 if str(report["status"]).endswith("_VERIFIED") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
