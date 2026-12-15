@@ -64,14 +64,15 @@ def test_empty_not_a_verified_inventory():
     assert result["status"] == "EMPTY_OR_NOT_READY"
 
 
-def test_creator_restli_entity_and_response():
+@pytest.mark.parametrize("metric_type", ["IMPRESSION", {"com.linkedin.adsexternalapi.memberanalytics.v1.CreatorPostAnalyticsMetricTypeV1": "IMPRESSION"}])
+def test_creator_restli_entity_and_response(metric_type):
     def handle(req):
         assert req.url.path == "/rest/memberCreatorPostAnalytics"
         assert req.url.params["entity"] == "(ugc:urn:li:ugcPost:123)"
         assert req.url.params["queryType"] == "IMPRESSION"
         assert req.url.params["aggregation"] == "TOTAL"
         return httpx.Response(200, json={"elements": [{"targetEntity": {"ugc": URN},
-                                                        "metricType": "IMPRESSION", "count": 0}]})
+                                                        "metricType": metric_type, "count": 0}]})
     report = probe(kind="creator", token="synthetic-token", scope=CREATOR,
                    marketing_version="202610", post_urn=URN, transport=httpx.MockTransport(handle))
     assert report["status"] == "IMPRESSION_RESPONSE_VERIFIED"

@@ -120,7 +120,10 @@ def probe(
     item = elements[0]
     target = item.get("targetEntity")
     target_ok = target == post_urn or (isinstance(target, dict) and target == {union: post_urn})
-    if (not target_ok or item.get("metricType") != "IMPRESSION"
+    metric_type = item.get("metricType")
+    if isinstance(metric_type, dict):
+        metric_type = metric_type.get("com.linkedin.adsexternalapi.memberanalytics.v1.CreatorPostAnalyticsMetricTypeV1") if len(metric_type) == 1 else None
+    if (not target_ok or metric_type != "IMPRESSION"
             or type(item.get("count")) is not int or item["count"] < 0
             or item.get("dateRange") is not None):
         return {**report, "status": "INVALID_RESPONSE"}
