@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from linkedin_insight.auth.probe import probe, token_from_env_file, main
+from linkedin_insight.auth.probe import probe, token_from_env_file
 
 DMA = "r_dma_portability_member"
 CREATOR = "r_member_postAnalytics"
@@ -102,7 +102,8 @@ def test_token_file_does_not_interpolate_other_values(tmp_path: Path):
         "OTHER_VALUE=synthetic-token\n"
         "LINKEDIN_ACCESS_TOKEN=${OTHER_VALUE}\n", encoding="utf-8"
     )
-    assert token_from_env_file(path) == "${OTHER_VALUE}"
+    with pytest.raises(ValueError, match="Missing or invalid"):
+        token_from_env_file(path)
 
 
 def test_reject_symlinked_env_file(tmp_path: Path):
