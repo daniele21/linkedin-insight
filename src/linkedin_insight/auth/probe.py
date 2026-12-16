@@ -142,7 +142,8 @@ def token_from_env_file(path: Path) -> str:
         raise ValueError("Refusing symlinked token file")
     values = dotenv_values(path, interpolate=False)
     token = values.get("LINKEDIN_ACCESS_TOKEN")
-    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+    if (not isinstance(token, str) or not token or any(c.isspace() for c in token)
+            or "$" in token or "{" in token or "}" in token):
         raise ValueError("Missing or invalid LINKEDIN_ACCESS_TOKEN in .env")
     return token
 
