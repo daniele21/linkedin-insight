@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 from getpass import getpass
+import os
+from pathlib import Path
 import json
 import re
 import sys
@@ -14,6 +16,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx
+from dotenv import dotenv_values
 
 API_ORIGIN = "https://api.linkedin.com"
 DMA_SCOPES = frozenset({"r_dma_portability_self_serve", "r_dma_portability_member"})
@@ -131,11 +134,26 @@ def probe(
             "metric": "IMPRESSION", "native_ui_comparison_tested": False}
 
 
+def token_from_env_file(path: Path) -> str:
+    """Load a single token from a local .env; never return it in diagnostics."""
+    if not path.is_file():
+        raise ValueError("Token .env file is missing")
+    if path.is_symlink():
+        raise ValueError("Refusing symlinked token file")
+    values = dotenv_values(path, interpolate=False)
+    token = values.get("LINKEDIN_ACCESS_TOKEN")
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        raise ValueError("Missing or invalid LINKEDIN_ACCESS_TOKEN in .env")
+    return token
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Explicit, redacted official LinkedIn API probe")
     parser.add_argument("kind", choices=["dma", "creator"])
     parser.add_argument("--scope", required=True, choices=sorted(DMA_SCOPES | {CREATOR_SCOPE}))
     parser.add_argument("--marketing-version")
+    parser.add_argument("--env-file", type=Path, metavar="PATH",
+                        help="Read LINKEDIN_ACCESS_TOKEN from a local .env file (never printed)")
     parser.add_argument("--confirm-authorized", action="store_true",
                         help="Confirm actual product grant, member consent and terms review")
     args = parser.parse_args(argv)
@@ -150,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         urn = getpass("Verified own post URN (not logged): ") if args.kind == "creator" else None
-        token = getpass("Official portal access token (not logged): ")
+        token = (token_from_env_file(args.env_file)
+                 if args.env_file else getpass("Official portal access token (not logged): "))
         report = probe(kind=args.kind, token=token, scope=args.scope,
                        marketing_version=args.marketing_version, post_urn=urn)
     except (ValueError, EOFError, KeyboardInterrupt):
