@@ -7,7 +7,16 @@ developer portal, run in a private local terminal:
 python -m linkedin_insight.auth.probe dma --scope r_dma_portability_self_serve --confirm-authorized
 ```
 Use the exact granted scope shown by the portal (the shared API docs also name
-r_dma_portability_member). The command prompts for the token without echoing it.
+r_dma_portability_member). The command prompts for the token without echoing it. Alternatively, create a
+local `.env` file in the repo root with `LINKEDIN_ACCESS_TOKEN=...`, set
+`chmod 600 .env`, verify `git check-ignore .env`, then run:
+```sh
+python -m linkedin_insight.auth.probe dma --scope r_dma_portability_self_serve --confirm-authorized --env-file .env
+```
+Only use a local .env file, never commit it; the repository already ignores
+`.env` and `.env.*` except the safe `.env.example`. The loader does not
+interpolate values or print the token. If `--env-file` is omitted, the existing
+interactive prompt remains the default.
 Do not place it in shell arguments, git, or chat. It makes one official
 MEMBER_SHARE_INFO request, using version 202312. It returns status and shape
 only; it does not persist data, follow pagination or claim that the full post
