@@ -83,7 +83,7 @@ def test_creator_restli_entity_and_response(metric_type):
 
 def test_token_from_env_file(tmp_path: Path):
     path = tmp_path / ".env"
-    path.write_text("LINKEDIN_ACCESS_TOKEN=synthetic-token\\n", encoding="utf-8")
+    path.write_text("LINKEDIN_ACCESS_TOKEN=synthetic-token\n", encoding="utf-8")
     assert token_from_env_file(path) == "synthetic-token"
 
 
@@ -91,7 +91,7 @@ def test_token_missing_and_empty_env_file(tmp_path: Path):
     path = tmp_path / ".env"
     with pytest.raises(ValueError, match="missing"):
         token_from_env_file(path)
-    path.write_text("LINKEDIN_ACCESS_TOKEN=\\n", encoding="utf-8")
+    path.write_text("LINKEDIN_ACCESS_TOKEN=\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Missing or invalid"):
         token_from_env_file(path)
 
@@ -99,15 +99,15 @@ def test_token_missing_and_empty_env_file(tmp_path: Path):
 def test_token_file_does_not_interpolate_other_values(tmp_path: Path):
     path = tmp_path / ".env"
     path.write_text(
-        "OTHER_VALUE=synthetic-token\\n"
-        "LINKEDIN_ACCESS_TOKEN=${OTHER_VALUE}\\n", encoding="utf-8"
+        "OTHER_VALUE=synthetic-token\n"
+        "LINKEDIN_ACCESS_TOKEN=${OTHER_VALUE}\n", encoding="utf-8"
     )
     assert token_from_env_file(path) == "${OTHER_VALUE}"
 
 
 def test_reject_symlinked_env_file(tmp_path: Path):
     target = tmp_path / "secret"
-    target.write_text("LINKEDIN_ACCESS_TOKEN=synthetic-token\\n", encoding="utf-8")
+    target.write_text("LINKEDIN_ACCESS_TOKEN=synthetic-token\n", encoding="utf-8")
     link = tmp_path / ".env"
     link.symlink_to(target)
     with pytest.raises(ValueError, match="symlink"):
