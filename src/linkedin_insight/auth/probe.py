@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from getpass import getpass
-import os
 from pathlib import Path
 import json
 import re
@@ -34,6 +33,8 @@ def probe(
     marketing_version: str | None = None,
     post_urn: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    domain: str = "MEMBER_SHARE_INFO",
+    authorization: bool = False,
 ) -> dict[str, object]:
     """Single documented GET. Scope is operator-attested, not introspected."""
     if not token or any(c.isspace() for c in token):
@@ -41,10 +42,14 @@ def probe(
     if kind == "dma":
         if scope not in DMA_SCOPES:
             raise ValueError("A granted personal portability scope is required")
-        endpoint = "/rest/memberSnapshotData"
-        query = "q=criteria&domain=MEMBER_SHARE_INFO"
+        if domain not in {"PROFILE", "MEMBER_SHARE_INFO"}:
+            raise ValueError("Unsupported diagnostic domain")
+        endpoint = "/rest/memberAuthorizations" if authorization else "/rest/memberSnapshotData"
+        query = "q=memberAndApplication" if authorization else f"q=criteria&domain={domain}"
         version = "202312"
     elif kind == "creator":
+        if authorization:
+            raise ValueError("Authorization check requires DMA")
         if scope != CREATOR_SCOPE:
             raise ValueError("Approved creator analytics scope is required")
         if not marketing_version or not VERSION.fullmatch(marketing_version):
@@ -62,6 +67,8 @@ def probe(
         "probe": kind, "version": version, "scope_attested": scope,
         "demographics": "NOT_DOCUMENTED", "stored": False,
     }
+    if kind == "dma":
+        report["check"] = "authorization" if authorization else domain
     # Fixed origin/path, no user-controlled URL and no redirects. Environment
     # proxies disabled so auth is not inadvertently sent to another service.
     try:
@@ -80,7 +87,7 @@ def probe(
                     return {**report, "status": "RATE_LIMITED"}
                 if status >= 500:
                     return {**report, "status": "TEMP_UNAVAILABLE"}
-                if status != 200:
+                if status not in {200, 404}:
                     return {**report, "status": "REQUEST_REJECTED"}
                 body = bytearray()
                 for chunk in response.iter_bytes():
@@ -95,16 +102,29 @@ def probe(
         # Never log HTTP exceptions, request URLs, headers or response bodies.
         return {**report, "status": "TRANSPORT_ERROR"}
 
+    if status == 404:
+        missing = isinstance(data, dict) and "no data found" in str(data.get("message", "")).lower()
+        return {**report, "status": "NO_DATA_FOUND" if missing else "RESOURCE_NOT_FOUND"}
     if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
         return {**report, "status": "INVALID_RESPONSE"}
     elements = data["elements"]
+    if authorization:
+        if not all(isinstance(e, dict) for e in elements):
+            return {**report, "status": "INVALID_RESPONSE"}
+        active = [e for e in elements if isinstance(e.get("memberComplianceScopes"), list)
+                  and "DMA" in e["memberComplianceScopes"]]
+        times = [e["regulatedAt"] for e in active
+                 if type(e.get("regulatedAt")) is int and e["regulatedAt"] > 0]
+        return {**report, "status": "DMA_AUTHORIZATION_VERIFIED" if active else "DMA_NOT_FOUND",
+                "authorizations": len(elements), "dma_active": bool(active),
+                "regulated_at_ms": min(times) if times else None}
     if kind == "dma":
         if not elements:
             return {**report, "status": "EMPTY_OR_NOT_READY"}
         if len(elements) != 1 or not isinstance(elements[0], dict):
             return {**report, "status": "INVALID_RESPONSE"}
         entry = elements[0]
-        if entry.get("snapshotDomain") != "MEMBER_SHARE_INFO":
+        if entry.get("snapshotDomain") != domain:
             return {**report, "status": "UNEXPECTED_DOMAIN"}
         records = entry.get("snapshotData")
         if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
@@ -153,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("kind", choices=["dma", "creator"])
     parser.add_argument("--scope", required=True, choices=sorted(DMA_SCOPES | {CREATOR_SCOPE}))
     parser.add_argument("--marketing-version")
+    parser.add_argument("--domain", choices=["PROFILE", "MEMBER_SHARE_INFO"], default="MEMBER_SHARE_INFO")
+    parser.add_argument("--check", choices=["snapshot", "authorization", "doctor"], default="snapshot")
     parser.add_argument("--env-file", type=Path, metavar="PATH",
                         help="Read LINKEDIN_ACCESS_TOKEN from a local .env file (never printed)")
     parser.add_argument("--confirm-authorized", action="store_true",
@@ -171,8 +193,20 @@ def main(argv: list[str] | None = None) -> int:
         urn = getpass("Verified own post URN (not logged): ") if args.kind == "creator" else None
         token = (token_from_env_file(args.env_file)
                  if args.env_file else getpass("Official portal access token (not logged): "))
+        if args.check != "snapshot" and args.kind != "dma":
+            raise ValueError("DMA diagnostic required")
+        if args.check == "doctor":
+            reports = [probe(kind="dma", token=token, scope=args.scope, authorization=True)]
+            if reports[0]["status"] == "DMA_AUTHORIZATION_VERIFIED":
+                for domain in ("PROFILE", "MEMBER_SHARE_INFO"):
+                    reports.append(probe(kind="dma", token=token, scope=args.scope, domain=domain))
+                    if reports[-1]["status"] in {"NOT_GRANTED", "RATE_LIMITED", "TEMP_UNAVAILABLE", "TRANSPORT_ERROR"}:
+                        break
+            print(json.dumps({"checks": reports, "stored": False}, sort_keys=True))
+            return 0 if len(reports) == 3 and all(str(r["status"]).endswith("_VERIFIED") for r in reports) else 1
         report = probe(kind=args.kind, token=token, scope=args.scope,
-                       marketing_version=args.marketing_version, post_urn=urn)
+                       marketing_version=args.marketing_version, post_urn=urn,
+                       domain=args.domain, authorization=args.check == "authorization")
     except (ValueError, EOFError, KeyboardInterrupt):
         print("Probe cancelled or invalid configuration.")
         return 2
