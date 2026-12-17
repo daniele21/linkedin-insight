@@ -1,4 +1,4 @@
-"""One-request feasibility diagnostic; not a production collector.
+"""Read-only feasibility diagnostic; not a production collector.
 
 The operator obtains a token through the official developer portal. No raw
 response, access token, post URN, or member record is printed or stored.
@@ -24,6 +24,69 @@ POST_URN = re.compile(r"urn:li:(share|ugcPost):[0-9]+")
 VERSION = re.compile(r"20[0-9]{2}(0[1-9]|1[0-2])")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 
+# Output keys are fixed candidates, not arbitrary provider-controlled strings.
+# Their presence does not establish a documented analytics capability.
+_SHARE_FIELDS = frozenset({
+    "Date", "ShareDate", "ShareLink", "ShareCommentary", "SharedUrl", "SharedURL",
+    "MediaUrl", "MediaURL", "Visibility", "Text", "URL", "Url", "PostUrl",
+    "PostURL", "PostId", "PostURN", "PostUrn", "URN", "Id", "Commentary",
+    "date", "createdAt", "publishedAt", "shareLink", "shareCommentary",
+    "sharedUrl", "mediaUrl", "visibility", "text", "url", "postUrl",
+    "postId", "postUrn", "urn", "id", "commentary",
+    "Impressions", "impressions", "Reach", "reach", "Reactions", "reactions",
+    "Likes", "likes", "Comments", "comments", "Shares", "shares",
+    "Reposts", "reposts", "Clicks", "clicks", "Demographics", "demographics",
+})
+_LINK_FIELDS = ("ShareLink", "shareLink", "PostUrl", "PostURL", "postUrl")
+
+
+def _schema_summary(records: list[dict], paging: object) -> dict[str, object]:
+    """Summarize known field coverage and exact link equality, never values."""
+    fields = {}
+    unknown = set()
+    for row in records:
+        unknown.update(row.keys() - _SHARE_FIELDS)
+    for name in sorted(_SHARE_FIELDS):
+        values = [row[name] for row in records if name in row]
+        if values:
+            fields[name] = {
+                "present": len(values),
+                "nonempty": sum(v is not None and v != "" and v != [] and v != {}
+                                for v in values),
+                "types": sorted({type(v).__name__ for v in values}),
+            }
+    links = []
+    conflicting = 0
+    for row in records:
+        candidates = {row[k] for k in _LINK_FIELDS
+                      if isinstance(row.get(k), str) and row[k].strip()}
+        if len(candidates) == 1:
+            links.append(next(iter(candidates)))
+        elif len(candidates) > 1:
+            conflicting += 1
+    page_info: dict[str, object] = {"metadata_present": isinstance(paging, dict)}
+    if isinstance(paging, dict):
+        for key in ("start", "count", "total"):
+            value = paging.get(key)
+            if type(value) is int and value >= 0:
+                page_info[key] = value
+        relations = paging.get("links")
+        if isinstance(relations, list):
+            page_info["next_link_present"] = any(
+                isinstance(link, dict) and link.get("rel") == "next"
+                for link in relations
+            )
+    return {
+        "fields": fields,
+        "unknown_field_names_count": len(unknown),
+        "rows_with_single_post_link_candidate": len(links),
+        "rows_with_conflicting_post_link_candidates": conflicting,
+        "distinct_exact_link_candidates": len(set(links)),
+        "duplicate_exact_link_candidates": len(links) - len(set(links)),
+        "paging": page_info,
+        "complete_inventory_verified": False,
+    }
+
 
 def probe(
     *,
@@ -35,10 +98,16 @@ def probe(
     transport: httpx.BaseTransport | None = None,
     domain: str = "MEMBER_SHARE_INFO",
     authorization: bool = False,
+    inspect: bool = False,
+    start: int = 0,
 ) -> dict[str, object]:
     """Single documented GET. Scope is operator-attested, not introspected."""
     if not token or any(c.isspace() for c in token):
         raise ValueError("Invalid access token format")
+    if inspect and (kind != "dma" or authorization or domain != "MEMBER_SHARE_INFO"):
+        raise ValueError("Inspection requires the post snapshot")
+    if type(start) is not int or start < 0 or (start != 0 and not inspect):
+        raise ValueError("Invalid inspection page")
     if kind == "dma":
         if scope not in DMA_SCOPES:
             raise ValueError("A granted personal portability scope is required")
@@ -47,6 +116,8 @@ def probe(
         endpoint = "/rest/memberAuthorizations" if authorization else "/rest/memberSnapshotData"
         query = "q=memberAndApplication" if authorization else f"q=criteria&domain={domain}"
         version = "202312"
+        if inspect:
+            query += f"&start={start}"
     elif kind == "creator":
         if authorization:
             raise ValueError("Authorization check requires DMA")
@@ -69,6 +140,9 @@ def probe(
     }
     if kind == "dma":
         report["check"] = "authorization" if authorization else domain
+    if inspect:
+        report["check"] = "inspect"
+        report["requested_start"] = start
     # Fixed origin/path, no user-controlled URL and no redirects. Environment
     # proxies disabled so auth is not inadvertently sent to another service.
     try:
@@ -97,7 +171,7 @@ def probe(
                 try:
                     data = json.loads(body)
                 except (ValueError, UnicodeError):
-                    return {**report, "status": "INVALID_RESPONSE"}
+                    return {**report, "status": "RESOURCE_NOT_FOUND" if status == 404 else "INVALID_RESPONSE"}
     except httpx.HTTPError:
         # Never log HTTP exceptions, request URLs, headers or response bodies.
         return {**report, "status": "TRANSPORT_ERROR"}
@@ -134,7 +208,8 @@ def probe(
             return {**report, "status": "EMPTY_OR_NOT_READY"}
         return {**report, "status": "SNAPSHOT_RESPONSE_VERIFIED",
                 "records_on_page": len(records), "pagination_tested": False,
-                "post_identity_tested": False}
+                "post_identity_tested": False,
+                **({"inspection": _schema_summary(records, data.get("paging"))} if inspect else {})}
 
     if not elements:
         return {**report, "status": "EMPTY_OR_NOT_READY"}
@@ -174,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scope", required=True, choices=sorted(DMA_SCOPES | {CREATOR_SCOPE}))
     parser.add_argument("--marketing-version")
     parser.add_argument("--domain", choices=["PROFILE", "MEMBER_SHARE_INFO"], default="MEMBER_SHARE_INFO")
-    parser.add_argument("--check", choices=["snapshot", "authorization", "doctor"], default="snapshot")
+    parser.add_argument("--check", choices=["snapshot", "authorization", "doctor", "inspect"], default="snapshot")
+    parser.add_argument("--start", type=int, default=0, help="Inspect a single snapshot page (default 0)")
     parser.add_argument("--env-file", type=Path, metavar="PATH",
                         help="Read LINKEDIN_ACCESS_TOKEN from a local .env file (never printed)")
     parser.add_argument("--confirm-authorized", action="store_true",
@@ -188,6 +264,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.kind == "dma" and args.scope not in DMA_SCOPES:
         print("DMA access requires a granted personal portability scope.")
+        return 2
+    if args.start < 0 or (args.start != 0 and args.check != "inspect") or (
+        args.check == "inspect" and (args.kind != "dma" or args.domain != "MEMBER_SHARE_INFO")
+    ):
+        print("Inspection requires a valid DMA post snapshot page.")
         return 2
     try:
         urn = getpass("Verified own post URN (not logged): ") if args.kind == "creator" else None
@@ -206,7 +287,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if len(reports) == 3 and all(str(r["status"]).endswith("_VERIFIED") for r in reports) else 1
         report = probe(kind=args.kind, token=token, scope=args.scope,
                        marketing_version=args.marketing_version, post_urn=urn,
-                       domain=args.domain, authorization=args.check == "authorization")
+                       domain=args.domain, authorization=args.check == "authorization",
+                       inspect=args.check == "inspect", start=args.start)
     except (ValueError, EOFError, KeyboardInterrupt):
         print("Probe cancelled or invalid configuration.")
         return 2
