@@ -9,6 +9,7 @@ import argparse
 from getpass import getpass
 from pathlib import Path
 import json
+from hashlib import sha256
 import re
 import sys
 from typing import Literal
@@ -23,6 +24,8 @@ CREATOR_SCOPE = "r_member_postAnalytics"
 POST_URN = re.compile(r"urn:li:(share|ugcPost):[0-9]+")
 VERSION = re.compile(r"20[0-9]{2}(0[1-9]|1[0-2])")
 MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_INVENTORY_REQUESTS = 20
+DEFAULT_INVENTORY_REQUESTS = 8
 
 # Output keys are fixed candidates, not arbitrary provider-controlled strings.
 # Their presence does not establish a documented analytics capability.
@@ -40,6 +43,19 @@ _SHARE_FIELDS = frozenset({
 _LINK_FIELDS = ("ShareLink", "shareLink", "PostUrl", "PostURL", "postUrl")
 
 
+def _post_link_candidates(records: list[dict]) -> tuple[list[str], int]:
+    links = []
+    conflicting = 0
+    for row in records:
+        candidates = {row[k] for k in _LINK_FIELDS
+                      if isinstance(row.get(k), str) and row[k].strip()}
+        if len(candidates) == 1:
+            links.append(next(iter(candidates)))
+        elif len(candidates) > 1:
+            conflicting += 1
+    return links, conflicting
+
+
 def _schema_summary(records: list[dict], paging: object) -> dict[str, object]:
     """Summarize known field coverage and exact link equality, never values."""
     fields = {}
@@ -55,15 +71,7 @@ def _schema_summary(records: list[dict], paging: object) -> dict[str, object]:
                                 for v in values),
                 "types": sorted({type(v).__name__ for v in values}),
             }
-    links = []
-    conflicting = 0
-    for row in records:
-        candidates = {row[k] for k in _LINK_FIELDS
-                      if isinstance(row.get(k), str) and row[k].strip()}
-        if len(candidates) == 1:
-            links.append(next(iter(candidates)))
-        elif len(candidates) > 1:
-            conflicting += 1
+    links, conflicting = _post_link_candidates(records)
     page_info: dict[str, object] = {"metadata_present": isinstance(paging, dict)}
     if isinstance(paging, dict):
         for key in ("start", "count", "total"):
@@ -88,6 +96,42 @@ def _schema_summary(records: list[dict], paging: object) -> dict[str, object]:
     }
 
 
+class _InventoryAudit:
+    """Ephemeral equality checks. Never serialize this accumulator."""
+
+    def __init__(self) -> None:
+        self.links: set[str] = set()
+        self.page_fingerprints: set[bytes] = set()
+        self.rows = 0
+        self.link_rows = 0
+        self.conflicting = 0
+        self.within_page_duplicates = 0
+        self.across_page_duplicates = 0
+
+    def add(self, records: list[dict], paging: object, start: int) -> str | None:
+        # Without the requested page index we cannot trust traversal progress.
+        if (not isinstance(paging, dict) or type(paging.get("start")) is not int
+                or paging["start"] != start):
+            return "PAGING_METADATA_INVALID"
+        # Ignore paging links and other metadata. Detect replay even with reordered rows.
+        fingerprint = sha256(b"".join(sorted(
+            sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).digest()
+            for row in records
+        ))).digest()
+        if fingerprint in self.page_fingerprints:
+            return "REPEATED_PAGE"
+        self.page_fingerprints.add(fingerprint)
+        links, conflicting = _post_link_candidates(records)
+        unique = set(links)
+        self.rows += len(records)
+        self.link_rows += len(links)
+        self.conflicting += conflicting
+        self.within_page_duplicates += len(links) - len(unique)
+        self.across_page_duplicates += len(unique & self.links)
+        self.links.update(unique)
+        return None
+
+
 def probe(
     *,
     kind: Literal["dma", "creator"],
@@ -100,10 +144,13 @@ def probe(
     authorization: bool = False,
     inspect: bool = False,
     start: int = 0,
+    _inventory: _InventoryAudit | None = None,
 ) -> dict[str, object]:
     """Single documented GET. Scope is operator-attested, not introspected."""
     if not token or any(c.isspace() for c in token):
         raise ValueError("Invalid access token format")
+    if _inventory is not None and not inspect:
+        raise ValueError("Inventory requires inspection")
     if inspect and (kind != "dma" or authorization or domain != "MEMBER_SHARE_INFO"):
         raise ValueError("Inspection requires the post snapshot")
     if type(start) is not int or start < 0 or (start != 0 and not inspect):
@@ -177,7 +224,14 @@ def probe(
         return {**report, "status": "TRANSPORT_ERROR"}
 
     if status == 404:
-        missing = isinstance(data, dict) and "no data found" in str(data.get("message", "")).lower()
+        message = data.get("message") if isinstance(data, dict) else None
+        normalized = message.strip().lower().rstrip(".") if isinstance(message, str) else ""
+        missing = "no data found" in normalized
+        if inspect:
+            report["snapshot_terminal_signal"] = normalized in {
+                "no data found for this memberid",
+                "no data found for this domain and memberid",
+            }
         return {**report, "status": "NO_DATA_FOUND" if missing else "RESOURCE_NOT_FOUND"}
     if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
         return {**report, "status": "INVALID_RESPONSE"}
@@ -206,6 +260,10 @@ def probe(
         # Only report shape and count; no record values or arbitrary keys.
         if not records:
             return {**report, "status": "EMPTY_OR_NOT_READY"}
+        if _inventory is not None:
+            problem = _inventory.add(records, data.get("paging"), start)
+            if problem:
+                return {**report, "status": problem}
         return {**report, "status": "SNAPSHOT_RESPONSE_VERIFIED",
                 "records_on_page": len(records), "pagination_tested": False,
                 "post_identity_tested": False,
@@ -229,6 +287,58 @@ def probe(
             "metric": "IMPRESSION", "native_ui_comparison_tested": False}
 
 
+def scan_inventory(
+    *, token: str, scope: str, max_requests: int = DEFAULT_INVENTORY_REQUESTS,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, object]:
+    """Bounded manual scan; never follows response links, retries or persists."""
+    if type(max_requests) is not int or not 1 <= max_requests <= MAX_INVENTORY_REQUESTS:
+        raise ValueError("Invalid inventory request budget")
+    audit = _InventoryAudit()
+    pages: list[dict[str, object]] = []
+    status = "REQUEST_BUDGET_EXHAUSTED"
+    terminal = False
+    for start in range(max_requests):
+        before = len(audit.links)
+        report = probe(kind="dma", token=token, scope=scope, inspect=True,
+                       start=start, transport=transport, _inventory=audit)
+        page = {"start": start, "status": report["status"]}
+        if "http_status" in report:
+            page["http_status"] = report["http_status"]
+        if report["status"] == "SNAPSHOT_RESPONSE_VERIFIED":
+            inspection = report["inspection"]
+            page.update({
+                "records": report["records_on_page"],
+                "distinct_exact_link_candidates": inspection["distinct_exact_link_candidates"],
+                "new_exact_link_candidates": len(audit.links) - before,
+                "paging": inspection["paging"],
+            })
+            pages.append(page)
+            continue
+        pages.append(page)
+        if report["status"] == "NO_DATA_FOUND" and report.get("snapshot_terminal_signal") is True and audit.rows:
+            terminal = True
+            status = "PAGINATION_END_OBSERVED"
+        else:
+            status = str(report["status"])
+        break
+    return {
+        "check": "inventory", "probe": "dma", "version": "202312",
+        "scope_attested": scope, "demographics": "NOT_DOCUMENTED", "stored": False,
+        "status": status, "request_budget": max_requests, "requests_made": len(pages),
+        "pages_accepted": len(audit.page_fingerprints), "pages": pages,
+        "records_scanned": audit.rows, "rows_with_single_post_link_candidate": audit.link_rows,
+        "rows_with_conflicting_post_link_candidates": audit.conflicting,
+        "rows_without_post_link_candidate": audit.rows - audit.link_rows - audit.conflicting,
+        "distinct_exact_link_candidates": len(audit.links),
+        "duplicate_exact_link_candidates": audit.link_rows - len(audit.links),
+        "within_page_duplicate_candidates": audit.within_page_duplicates,
+        "across_page_duplicate_candidates": audit.across_page_duplicates,
+        "terminal_page_observed": terminal, "pagination_tested": terminal,
+        "complete_inventory_verified": False, "post_identity_tested": False,
+    }
+
+
 def token_from_env_file(path: Path) -> str:
     """Load a single token from a local .env; never return it in diagnostics."""
     if not path.is_file():
@@ -249,8 +359,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scope", required=True, choices=sorted(DMA_SCOPES | {CREATOR_SCOPE}))
     parser.add_argument("--marketing-version")
     parser.add_argument("--domain", choices=["PROFILE", "MEMBER_SHARE_INFO"], default="MEMBER_SHARE_INFO")
-    parser.add_argument("--check", choices=["snapshot", "authorization", "doctor", "inspect"], default="snapshot")
+    parser.add_argument("--check", choices=["snapshot", "authorization", "doctor", "inspect", "inventory"], default="snapshot")
     parser.add_argument("--start", type=int, default=0, help="Inspect a single snapshot page (default 0)")
+    parser.add_argument("--max-requests", type=int, default=None,
+                        help="Inventory request budget (default 8, max 20; includes end probe)")
     parser.add_argument("--env-file", type=Path, metavar="PATH",
                         help="Read LINKEDIN_ACCESS_TOKEN from a local .env file (never printed)")
     parser.add_argument("--confirm-authorized", action="store_true",
@@ -266,8 +378,9 @@ def main(argv: list[str] | None = None) -> int:
         print("DMA access requires a granted personal portability scope.")
         return 2
     if args.start < 0 or (args.start != 0 and args.check != "inspect") or (
-        args.check == "inspect" and (args.kind != "dma" or args.domain != "MEMBER_SHARE_INFO")
-    ):
+        args.check in {"inspect", "inventory"} and (args.kind != "dma" or args.domain != "MEMBER_SHARE_INFO")
+    ) or (args.max_requests is not None and (args.check != "inventory" or
+          not 1 <= args.max_requests <= MAX_INVENTORY_REQUESTS)):
         print("Inspection requires a valid DMA post snapshot page.")
         return 2
     try:
@@ -276,6 +389,11 @@ def main(argv: list[str] | None = None) -> int:
                  if args.env_file else getpass("Official portal access token (not logged): "))
         if args.check != "snapshot" and args.kind != "dma":
             raise ValueError("DMA diagnostic required")
+        if args.check == "inventory":
+            report = scan_inventory(token=token, scope=args.scope,
+                                    max_requests=args.max_requests or DEFAULT_INVENTORY_REQUESTS)
+            print(json.dumps(report, sort_keys=True))
+            return 0 if report["terminal_page_observed"] else 1
         if args.check == "doctor":
             reports = [probe(kind="dma", token=token, scope=args.scope, authorization=True)]
             if reports[0]["status"] == "DMA_AUTHORIZATION_VERIFIED":

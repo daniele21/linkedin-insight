@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from linkedin_insight.auth.probe import probe, token_from_env_file
+from linkedin_insight.auth.probe import probe, scan_inventory, token_from_env_file
 
 DMA = "r_dma_portability_member"
 CREATOR = "r_member_postAnalytics"
@@ -251,3 +251,136 @@ def test_doctor_gates_snapshot_requests(tmp_path, monkeypatch, capsys, authoriza
     assert code == (0 if authorization_ok else 1)
     assert len(calls) == (3 if authorization_ok else 1)
     assert len(json.loads(capsys.readouterr().out)["checks"]) == len(calls)
+
+
+def _snapshot_page(start, rows, *, paging=True):
+    payload = {"elements": [{"snapshotDomain": "MEMBER_SHARE_INFO", "snapshotData": rows}]}
+    if paging:
+        payload["paging"] = {"start": start, "count": 10, "total": 1,
+                             "links": [{"rel": "next", "href": "https://example.invalid/synthetic-secret"}]}
+    return httpx.Response(200, json=payload)
+
+
+def test_inventory_cross_page_dedup_and_documented_end():
+    a, b, c = ("https://www.linkedin.com/feed/update/urn:li:activity:" + str(n)
+               for n in (100, 200, 300))
+    calls = []
+    def handle(req):
+        assert req.method == "GET"
+        assert req.url.host == "api.linkedin.com"
+        assert req.url.path == "/rest/memberSnapshotData"
+        assert req.url.params["domain"] == "MEMBER_SHARE_INFO"
+        start = int(req.url.params["start"])
+        calls.append(start)
+        if start == 0:
+            return _snapshot_page(0, [{"ShareLink": a}, {"ShareLink": a}, {"ShareLink": b}])
+        if start == 1:
+            return _snapshot_page(1, [{"ShareLink": a}, {"ShareLink": c},
+                                      {"ShareLink": c}, {"SharedUrl": "synthetic-secret"},
+                                      {"ShareLink": a, "postUrl": b}])
+        return httpx.Response(404, json={"message": "No data found for this memberId"})
+    report = scan_inventory(token="synthetic-token", scope=DMA,
+                            transport=httpx.MockTransport(handle))
+    assert calls == [0, 1, 2]  # misleading total=1 and off-origin links ignored
+    assert report["status"] == "PAGINATION_END_OBSERVED"
+    assert report["records_scanned"] == 8
+    assert report["pages_accepted"] == 2
+    assert report["requests_made"] == 3
+    assert report["distinct_exact_link_candidates"] == 3
+    assert report["duplicate_exact_link_candidates"] == 3
+    assert report["within_page_duplicate_candidates"] == 2
+    assert report["across_page_duplicate_candidates"] == 1
+    assert report["rows_without_post_link_candidate"] == 1
+    assert report["rows_with_conflicting_post_link_candidates"] == 1
+    assert report["terminal_page_observed"] is True
+    assert report["pagination_tested"] is True
+    assert report["complete_inventory_verified"] is False
+    assert report["post_identity_tested"] is False
+    assert report["pages"][1]["new_exact_link_candidates"] == 1
+    output = json.dumps(report)
+    for secret in (a, b, c, "synthetic-secret", "example.invalid", "synthetic-token"):
+        assert secret not in output
+
+
+@pytest.mark.parametrize(("which", "expected"), [
+    ("repeat", "REPEATED_PAGE"), ("wrong_index", "PAGING_METADATA_INVALID"),
+    ("no_paging", "PAGING_METADATA_INVALID"), ("rate_limit", "RATE_LIMITED"),
+    ("auth", "NOT_GRANTED"), ("generic_404", "RESOURCE_NOT_FOUND"),
+    ("unrecognized_no_data", "NO_DATA_FOUND"), ("empty", "EMPTY_OR_NOT_READY"),
+])
+def test_inventory_stops_on_ambiguity_or_failure(which, expected):
+    calls = []
+    def handle(req):
+        start = int(req.url.params["start"])
+        calls.append(start)
+        rows = [{"ShareLink": "synthetic-a"}, {"ShareLink": "synthetic-b"}]
+        if start == 0:
+            return _snapshot_page(0, rows)
+        if which == "repeat":
+            return _snapshot_page(1, list(reversed(rows)))
+        if which == "wrong_index":
+            return _snapshot_page(0, [{"ShareLink": "synthetic-c"}])
+        if which == "no_paging":
+            return _snapshot_page(1, [{"ShareLink": "synthetic-c"}], paging=False)
+        if which == "rate_limit":
+            return httpx.Response(429)
+        if which == "auth":
+            return httpx.Response(401)
+        if which == "generic_404":
+            return httpx.Response(404, json={"message": "Unknown resource"})
+        if which == "unrecognized_no_data":
+            return httpx.Response(404, json={"message": "No data found for a different object"})
+        return httpx.Response(200, json={"elements": []})
+    report = scan_inventory(token="synthetic-token", scope=DMA, transport=httpx.MockTransport(handle))
+    assert calls == [0, 1]
+    assert report["status"] == expected
+    assert report["records_scanned"] == 2
+    assert report["pages_accepted"] == 1
+    assert report["terminal_page_observed"] is False
+    assert report["complete_inventory_verified"] is False
+
+
+def test_inventory_first_page_404_not_completion():
+    report = scan_inventory(token="synthetic-token", scope=DMA,
+        transport=httpx.MockTransport(lambda req: httpx.Response(404, json={
+            "message": "No data found for this domain and memberId."
+        })))
+    assert report["status"] == "NO_DATA_FOUND"
+    assert report["requests_made"] == 1
+    assert report["terminal_page_observed"] is False
+
+
+def test_inventory_bounded_request_budget():
+    calls = []
+    def handle(req):
+        start = int(req.url.params["start"])
+        calls.append(start)
+        return _snapshot_page(start, [{"ShareLink": "synthetic-" + str(start)}])
+    report = scan_inventory(token="synthetic-token", scope=DMA, max_requests=2,
+                            transport=httpx.MockTransport(handle))
+    assert calls == [0, 1]
+    assert report["status"] == "REQUEST_BUDGET_EXHAUSTED"
+    assert report["distinct_exact_link_candidates"] == 2
+    assert report["terminal_page_observed"] is False
+
+
+@pytest.mark.parametrize("budget", [0, -1, 21, True])
+def test_inventory_rejects_bad_budget(budget):
+    with pytest.raises(ValueError):
+        scan_inventory(token="synthetic-token", scope=DMA, max_requests=budget,
+                       transport=httpx.MockTransport(lambda req: pytest.fail("unexpected request")))
+
+
+def test_inventory_cli(tmp_path, monkeypatch, capsys):
+    from linkedin_insight.auth import probe as module
+    path = tmp_path / ".env"
+    path.write_text("LINKEDIN_ACCESS_TOKEN=synthetic-token\n", encoding="utf-8")
+    monkeypatch.setattr(module.sys.stdin, "isatty", lambda: True)
+    def fake_scan(**kwargs):
+        assert kwargs["max_requests"] == 5
+        assert kwargs["token"] == "synthetic-token"
+        return {"status": "PAGINATION_END_OBSERVED", "terminal_page_observed": True}
+    monkeypatch.setattr(module, "scan_inventory", fake_scan)
+    assert module.main(["dma", "--scope", DMA, "--confirm-authorized", "--env-file",
+                        str(path), "--check", "inventory", "--max-requests", "5"]) == 0
+    assert "synthetic-token" not in capsys.readouterr().out

@@ -50,6 +50,32 @@ Candidate metric/demographic field names, even if present, are not proof of
 metric semantics, authorization or audience coverage. Keep the report private.
 
 
+## Bounded inventory scan
+
+After reviewing the terms and explicitly authorizing the read-only request:
+```sh
+python -m linkedin_insight.auth.probe dma --scope r_dma_portability_self_serve --confirm-authorized --env-file .env --check inventory --max-requests 8
+```
+The command starts at page 0, requests successive integer start indexes on the
+fixed documented endpoint, and stops at the documented no-data response after
+at least one accepted data page. It never trusts a returned URL, never uses
+paging total as a stop condition and does not retry failures. The request budget
+includes the terminal probe (default 8, hard maximum 20). Missing/mismatched
+paging start, repeated page content, initial no-data, empty or malformed
+responses, other HTTP errors and rate limits stop the scan. A repeated page is
+excluded from accepted counts. No scheduling or storage is enabled.
+
+It reports accepted page counts, total records read, exact link-candidate
+distinct counts, within-page duplicates and cross-page duplicates (one per
+distinct candidate per subsequent page). These two duplicate counts sum to
+single-candidate record count minus global distinct candidates. Conflicting
+aliases and records without a candidate are counted separately. No links,
+hashes, content, identifiers, URLs or actual record values are returned.
+`PAGINATION_END_OBSERVED` indicates a recognized terminal response, not a
+guarantee that all historical posts are present or distinct links identify
+distinct posts. The complete-inventory and identity verification flags remain
+false. Live storage and analytics are separate gated work.
+
 Only with approved Community Management access:
 ```sh
 python -m linkedin_insight.auth.probe creator --scope r_member_postAnalytics --marketing-version YYYYMM --confirm-authorized
